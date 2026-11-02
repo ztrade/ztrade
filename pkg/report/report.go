@@ -175,12 +175,75 @@ func (r *Report) Analyzer() (err error) {
 	bal.SetLever(r.lever)
 	// startBalance := bal.Get()
 
+	type equityState struct {
+		realized  float64
+		position  float64
+		avgOpen   float64
+		lastPrice float64
+	}
+	eq := &equityState{}
+	updateEquity := func(v Trade, fee float64) {
+		eq.realized -= fee
+		if v.Action.IsOpen() {
+			delta := v.Amount
+			if !v.Action.IsLong() {
+				delta = -v.Amount
+			}
+			if eq.position == 0 {
+				eq.position = delta
+				eq.avgOpen = v.Price
+			} else if (eq.position > 0) == (delta > 0) {
+				oldAmount := math.Abs(eq.position)
+				addAmount := math.Abs(delta)
+				eq.avgOpen = (eq.avgOpen*oldAmount + v.Price*addAmount) / (oldAmount + addAmount)
+				eq.position += delta
+			} else {
+				closeAmount := math.Min(math.Abs(eq.position), math.Abs(delta))
+				if eq.position > 0 {
+					eq.realized += (v.Price - eq.avgOpen) * closeAmount
+					eq.position -= closeAmount
+				} else {
+					eq.realized += (eq.avgOpen - v.Price) * closeAmount
+					eq.position += closeAmount
+				}
+				if remainder := math.Abs(delta) - closeAmount; remainder > 0 {
+					eq.position = math.Copysign(remainder, delta)
+					eq.avgOpen = v.Price
+				} else if eq.position == 0 {
+					eq.avgOpen = 0
+				}
+			}
+		} else {
+			closeAmount := math.Min(math.Abs(v.Amount), math.Abs(eq.position))
+			if eq.position > 0 {
+				eq.realized += (v.Price - eq.avgOpen) * closeAmount
+				eq.position -= closeAmount
+			} else if eq.position < 0 {
+				eq.realized += (eq.avgOpen - v.Price) * closeAmount
+				eq.position += closeAmount
+			}
+			if math.Abs(eq.position) < 1e-9 {
+				eq.position = 0
+				eq.avgOpen = 0
+			}
+		}
+		eq.lastPrice = v.Price
+	}
+	equityTotal := func() float64 {
+		total := r.balanceInit + eq.realized
+		if eq.position != 0 && eq.lastPrice != 0 {
+			total += (eq.lastPrice - eq.avgOpen) * eq.position
+		}
+		return total
+	}
+
 	for _, v := range r.trades {
 		profit, profitRate, fee, err = bal.AddTrade(v)
 		if err != nil {
 			log.Error("Report add trade error:", err.Error())
 			return
 		}
+		updateEquity(v, fee)
 		r.result.TotalFee = common.FloatAdd(r.result.TotalFee, fee)
 		actTotal = common.FloatMul(v.Price, v.Amount)
 		if v.Action.IsLong() {
@@ -195,7 +258,7 @@ func (r *Report) Analyzer() (err error) {
 		}
 
 		tmplData = &RptAct{Trade: v,
-			Total:    common.FormatFloat(bal.Get(), 4),
+			Total:    common.FormatFloat(equityTotal(), 4),
 			Profit:   common.FormatFloat(profit, 4),
 			Fee:      fee,
 			IsFinish: false,
@@ -231,11 +294,12 @@ func (r *Report) Analyzer() (err error) {
 				}
 			}
 			costOnce = 0
-			r.balanceEnd = bal.Get()
+			r.balanceEnd = equityTotal()
 		}
 		lastTmplData = tmplData
 	}
 	r.result.TotalAction = len(r.tmplDatas)
+	r.result.MaxLose = common.FormatFloat(r.maxLose, 4)
 	// endBalance - startBalance
 	if total > 0 {
 		r.result.WinRate = common.FormatFloat(common.FloatDiv(float64(success), float64(total)), 4)
